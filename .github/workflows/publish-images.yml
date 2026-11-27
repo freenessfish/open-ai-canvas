@@ -1,128 +1,156 @@
+# canvas-deploy-workflow: production-platforms-v1
 name: Publish container images
+run-name: Production images ${{ inputs.source_tag }} / ${{ inputs.source_commit }} / ${{ inputs.platforms }}
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - "v*"
   workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Upstream release tag
+        required: true
+        type: string
+      source_commit:
+        description: Full upstream release commit
+        required: true
+        type: string
+      platforms:
+        description: Target Linux platforms
+        type: choice
+        default: linux/amd64
+        options:
+          - linux/amd64
+          - linux/arm64
+          - linux/amd64,linux/arm64
 
 permissions:
   contents: read
 
-# main 和 tag 的同一提交串行进入；后到的一轮复用已校验的 SHA 镜像。
+env:
+  UPSTREAM_REPOSITORY: ddcat-ai/open-ai-canvas
+
+# 此流程只安装在 Fork 已有的 deploy/production 分支；同一提交的平台组合分别串行发布。
 concurrency:
-  group: publish-${{ github.sha }}
+  group: production-images-${{ inputs.source_commit }}-${{ inputs.platforms }}
   cancel-in-progress: false
 
 jobs:
-  checks:
-    name: Quality checks
-    uses: ./.github/workflows/quality.yml
-
   prepare:
     name: Resolve build version
-    runs-on: ubuntu-latest
+    if: github.repository == 'freenessfish/open-ai-canvas' && github.ref == 'refs/heads/deploy/production'
+    runs-on: ubuntu-24.04
     outputs:
-      version: ${{ steps.info.outputs.version }}
-      image_tag: ${{ steps.info.outputs.image_tag }}
+      architectures: ${{ steps.info.outputs.architectures }}
       build_time: ${{ steps.info.outputs.build_time }}
-      owner: ${{ steps.info.outputs.owner }}
+      image_tag: ${{ steps.info.outputs.image_tag }}
+      images: ${{ steps.info.outputs.images }}
+      run_attempt: ${{ steps.info.outputs.run_attempt }}
+      source_commit: ${{ steps.info.outputs.source_commit }}
+      version: ${{ steps.info.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPOSITORY }}
+          ref: refs/tags/${{ inputs.source_tag }}
+          persist-credentials: false
       - id: info
-        name: Validate release metadata
+        name: Verify upstream release and quality checks
         env:
-          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          PLATFORMS: ${{ inputs.platforms }}
         shell: bash
         run: |
-          version="$(tr -d '\r\n' < VERSION)"
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            [[ "$version" == "$GITHUB_REF_NAME" ]] || { echo "VERSION=$version does not match tag $GITHUB_REF_NAME" >&2; exit 1; }
-            grep -Fqx "## $version" CHANGELOG.md || { echo "CHANGELOG.md is missing ## $version" >&2; exit 1; }
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "image_tag=${version#v}" >> "$GITHUB_OUTPUT"
-          # 相同提交的 main/tag/重跑使用相同时间，避免人为破坏缓存。
-          echo "build_time=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
-          echo "owner=${REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          [[ "$SOURCE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?([+-][0-9A-Za-z.-]+)?$ ]]
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]]
+          [[ "$(tr -d '\r\n' < VERSION)" == "$SOURCE_TAG" ]]
+          grep -Fqx "## $SOURCE_TAG" CHANGELOG.md
 
-  # 镜像构建与质量检查并行：构建只推送不可变的 sha-<commit> 标签，不会被部署使用；
-  # 可变标签（latest / 版本号）的推广在 publish 中进行，并且必须等待 checks 通过。
-  # 这样发布总耗时约为 max(检查, 构建) 而不是两者相加。
+          case "$PLATFORMS" in
+            linux/amd64) architectures='["amd64"]'; platform_suffix=amd64 ;;
+            linux/arm64) architectures='["arm64"]'; platform_suffix=arm64 ;;
+            linux/amd64,linux/arm64) architectures='["amd64","arm64"]'; platform_suffix=amd64-arm64 ;;
+            *) echo "Unsupported platforms: $PLATFORMS" >&2; exit 1 ;;
+          esac
+
+          # 只接受上游对同一发布标签和完整提交的成功发布；上游发布任务已包含质量门禁。
+          run_id=$(curl --fail --silent --show-error --retry 2 --max-time 30 --get \
+            --header 'Accept: application/vnd.github+json' \
+            --data-urlencode "branch=$SOURCE_TAG" --data-urlencode "head_sha=$SOURCE_COMMIT" \
+            --data-urlencode 'event=push' --data-urlencode 'status=success' \
+            "$GITHUB_API_URL/repos/$UPSTREAM_REPOSITORY/actions/workflows/publish-images.yml/runs" |
+            jq -r --arg repo "$UPSTREAM_REPOSITORY" --arg tag "$SOURCE_TAG" --arg sha "$SOURCE_COMMIT" \
+              '[.workflow_runs[] | select(.head_repository.full_name == $repo and .head_branch == $tag and .head_sha == $sha and .event == "push" and .status == "completed" and .conclusion == "success")][0].id // empty')
+          [[ "$run_id" =~ ^[0-9]+$ ]] || { echo 'No successful upstream release run for this tag and commit' >&2; exit 1; }
+
+          images='[{"name":"open-ai-canvas-web","dockerfile":"Dockerfile"},{"name":"open-ai-canvas-backend","dockerfile":"backend/Dockerfile"}]'
+          if [[ -f yingce-agent/Dockerfile ]]; then
+            images=$(jq -c '. + [{"name":"open-ai-canvas-yingce-agent","dockerfile":"yingce-agent/Dockerfile"}]' <<< "$images")
+          fi
+          {
+            echo "architectures=$architectures"
+            echo "build_time=$(git show -s --format=%cI HEAD)"
+            echo "image_tag=sha-$SOURCE_COMMIT-$platform_suffix-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            echo "images=$images"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "source_commit=$SOURCE_COMMIT"
+            echo "version=$SOURCE_TAG"
+          } >> "$GITHUB_OUTPUT"
+          echo "Verified upstream release refs/tags/$SOURCE_TAG $SOURCE_COMMIT ($PLATFORMS), quality run $run_id"
+
   build:
-    name: Build ${{ matrix.image }} (${{ matrix.arch }})
-    needs: [prepare]
+    name: Build ${{ matrix.image.name }} (${{ matrix.arch }})
+    needs: prepare
     permissions:
       contents: read
       packages: write
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Web 的构建阶段固定 BUILDPLATFORM，静态文件只编译一次。
-          - image: open-ai-canvas-web
-            dockerfile: Dockerfile
-            arch: multi
-            platforms: linux/amd64,linux/arm64
-            runner: ubuntu-24.04
-          - image: open-ai-canvas-backend
-            dockerfile: backend/Dockerfile
-            arch: amd64
-            platforms: linux/amd64
-            runner: ubuntu-24.04
-          - image: open-ai-canvas-backend
-            dockerfile: backend/Dockerfile
-            arch: arm64
-            platforms: linux/arm64
-            runner: ubuntu-24.04-arm
-          - image: open-ai-canvas-yingce-agent
-            dockerfile: yingce-agent/Dockerfile
-            arch: multi
-            platforms: linux/amd64,linux/arm64
-            runner: ubuntu-24.04
+        image: ${{ fromJSON(needs.prepare.outputs.images) }}
+        arch: ${{ fromJSON(needs.prepare.outputs.architectures) }}
     env:
-      IMAGE: ghcr.io/${{ needs.prepare.outputs.owner }}/${{ matrix.image }}
+      IMAGE: ghcr.io/freenessfish/${{ matrix.image.name }}
     steps:
+      - name: Verify the current run attempt
+        env:
+          PREPARE_ATTEMPT: ${{ needs.prepare.outputs.run_attempt }}
+        shell: bash
+        run: |
+          [[ "$PREPARE_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || { echo 'Preparation belongs to an earlier attempt. Re-run all jobs.' >&2; exit 1; }
       - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPOSITORY }}
+          ref: ${{ needs.prepare.outputs.source_commit }}
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Reuse an existing commit image
-        id: existing
-        env:
-          IMAGE_REF: ${{ env.IMAGE }}:sha-${{ github.sha }}-${{ matrix.arch }}
-        run: bash .github/scripts/resolve-image.sh "$IMAGE_REF"
-      - name: Build and push immutable commit image
+      - name: Build and push by digest
         id: build
-        # A version tag is a release boundary: rebuild its image even if a SHA tag
-        # already exists, so a stale/corrupt SHA tag cannot be promoted as a release.
-        if: startsWith(github.ref, 'refs/tags/v') || steps.existing.outputs.found != 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
-          platforms: ${{ matrix.platforms }}
-          push: true
+          file: ${{ matrix.image.dockerfile }}
+          platforms: linux/${{ matrix.arch }}
           build-args: |
             BUILD_VERSION=${{ needs.prepare.outputs.version }}
-            BUILD_COMMIT=${{ github.sha }}
+            BUILD_COMMIT=${{ needs.prepare.outputs.source_commit }}
             BUILD_TIME=${{ needs.prepare.outputs.build_time }}
-          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.source_commit }}
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
-          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.name }}-${{ matrix.arch }}
       - name: Record image digest
         env:
-          DIGEST: ${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         shell: bash
         run: |
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid image digest" >&2; exit 1; }
@@ -130,32 +158,35 @@ jobs:
           touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
       - uses: actions/upload-artifact@v4
         with:
-          name: digests-${{ matrix.image }}-${{ matrix.arch }}
+          name: digests-${{ github.run_attempt }}-${{ matrix.image.name }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
-          overwrite: true
           retention-days: 7
 
   publish:
-    name: Publish ${{ matrix.image }} manifest
-    needs: [checks, prepare, build]
-    runs-on: ubuntu-latest
+    name: Publish ${{ matrix.image.name }} manifest
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
     permissions:
-      contents: read
       packages: write
     strategy:
       fail-fast: false
       matrix:
-        image: [open-ai-canvas-web, open-ai-canvas-backend, open-ai-canvas-yingce-agent]
-    # 不同提交可并行编译，但同一镜像的可变标签更新必须串行。
-    concurrency:
-      group: image-tags-${{ matrix.image }}-${{ github.ref }}
-      cancel-in-progress: false
+        image: ${{ fromJSON(needs.prepare.outputs.images) }}
+    env:
+      IMAGE: ghcr.io/freenessfish/${{ matrix.image.name }}
+      IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+      ARCHITECTURES: ${{ needs.prepare.outputs.architectures }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Verify the current run attempt
+        env:
+          PREPARE_ATTEMPT: ${{ needs.prepare.outputs.run_attempt }}
+        shell: bash
+        run: |
+          [[ "$PREPARE_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || { echo 'Preparation belongs to an earlier attempt. Re-run all jobs.' >&2; exit 1; }
       - uses: actions/download-artifact@v4
         with:
-          pattern: digests-${{ matrix.image }}-*
+          pattern: digests-${{ github.run_attempt }}-${{ matrix.image.name }}-*
           path: ${{ runner.temp }}/digests
           merge-multiple: true
       - uses: docker/setup-buildx-action@v3
@@ -164,71 +195,18 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Promote verified digests
-        env:
-          GH_TOKEN: ${{ github.token }}
-          IMAGE: ghcr.io/${{ needs.prepare.outputs.owner }}/${{ matrix.image }}
-          VERSION_TAG: ${{ needs.prepare.outputs.image_tag }}
-          DIGEST_DIR: ${{ runner.temp }}/digests
-          EXPECTED_DIGESTS: ${{ matrix.image == 'open-ai-canvas-backend' && '2' || '1' }}
-        run: bash .github/scripts/promote-image.sh
-
-  release:
-    name: Publish release assets
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: publish
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: backend/go.mod
-          cache-dependency-path: backend/go.sum
-      - name: Build Host Updater
-        working-directory: backend
+      - name: Publish the requested platform set
         shell: bash
         run: |
-          mkdir -p ../dist
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "../dist/open-ai-canvas-host-updater-linux-$arch" ./cmd/host-updater
+          set -euo pipefail
+          shopt -s nullglob
+          files=("$RUNNER_TEMP/digests"/*)
+          expected=$(jq -r length <<< "$ARCHITECTURES")
+          [[ ${#files[@]} -eq "$expected" ]] || { echo 'Incomplete image digest set for this attempt. Re-run all jobs.' >&2; exit 1; }
+          sources=()
+          for file in "${files[@]}"; do
+            digest=${file##*/}
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+            sources+=("$IMAGE@sha256:$digest")
           done
-          cd ../dist
-          sha256sum open-ai-canvas-host-updater-linux-* > SHA256SUMS
-      - name: Prepare release notes
-        shell: bash
-        run: |
-          version="$GITHUB_REF_NAME"
-          awk -v heading="## $version" '
-            $0 == heading { found=1; next }
-            found && /^## / { exit }
-            found { print }
-          ' CHANGELOG.md > dist/RELEASE_NOTES.md
-          test -s dist/RELEASE_NOTES.md || printf '影策 %s\n' "$version" > dist/RELEASE_NOTES.md
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          prerelease_args=()
-          if [[ "$GITHUB_REF_NAME" == *-* || "$GITHUB_REF_NAME" == *.rc* || "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            prerelease_args+=(--prerelease)
-          fi
-          assets=(
-            dist/open-ai-canvas-host-updater-linux-amd64
-            dist/open-ai-canvas-host-updater-linux-arm64
-            dist/SHA256SUMS
-            docker-compose.deploy.yml
-          )
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
-              --verify-tag \
-              --title "$GITHUB_REF_NAME" \
-              --notes-file dist/RELEASE_NOTES.md \
-              "${prerelease_args[@]}"
-          fi
+          docker buildx imagetools create --tag "$IMAGE:$IMAGE_TAG" "${sources[@]}"
