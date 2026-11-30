@@ -38,6 +38,9 @@ jobs:
     name: Resolve build version
     if: github.repository == 'freenessfish/open-ai-canvas' && github.ref == 'refs/heads/deploy/production'
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     outputs:
       architectures: ${{ steps.info.outputs.architectures }}
       build_time: ${{ steps.info.outputs.build_time }}
@@ -58,6 +61,7 @@ jobs:
           SOURCE_TAG: ${{ inputs.source_tag }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           PLATFORMS: ${{ inputs.platforms }}
+          UPSTREAM_API_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -74,14 +78,36 @@ jobs:
           esac
 
           # 只接受上游对同一发布标签和完整提交的成功发布；上游发布任务已包含质量门禁。
-          run_id=$(curl --fail --silent --show-error --retry 2 --max-time 30 --get \
-            --header 'Accept: application/vnd.github+json' \
-            --data-urlencode "branch=$SOURCE_TAG" --data-urlencode "head_sha=$SOURCE_COMMIT" \
-            --data-urlencode 'event=push' --data-urlencode 'status=success' \
-            "$GITHUB_API_URL/repos/$UPSTREAM_REPOSITORY/actions/workflows/publish-images.yml/runs" |
-            jq -r --arg repo "$UPSTREAM_REPOSITORY" --arg tag "$SOURCE_TAG" --arg sha "$SOURCE_COMMIT" \
-              '[.workflow_runs[] | select(.head_repository.full_name == $repo and .head_branch == $tag and .head_sha == $sha and .event == "push" and .status == "completed" and .conclusion == "success")][0].id // empty')
+          api_body=$(mktemp)
+          trap 'rm -f -- "$api_body"' EXIT
+          query_upstream_runs() {
+            curl --disable --silent --show-error --retry 2 --retry-max-time 35 --max-time 30 --get \
+              --output "$api_body" --write-out '%{http_code}' \
+              --header 'Accept: application/vnd.github+json' \
+              --header 'X-GitHub-Api-Version: 2026-03-10' \
+              --data-urlencode "branch=$SOURCE_TAG" --data-urlencode "head_sha=$SOURCE_COMMIT" \
+              --data-urlencode 'event=push' --data-urlencode 'status=success' \
+              "$@" "$GITHUB_API_URL/repos/$UPSTREAM_REPOSITORY/actions/workflows/publish-images.yml/runs"
+          }
+          report_api_error() {
+            local message
+            message=$(jq -r '.message | strings | gsub("[[:cntrl:]]"; " ") | .[:300]' "$api_body" 2>/dev/null) || message=''
+            printf 'Upstream workflow API (%s) returned HTTP %s: %s\n' "$api_mode" "$http_status" "${message:-No API error message}" >&2
+          }
+
+          # 优先使用当前作业的短期令牌；若安装权限不覆盖上游，则匿名查询同一个公开端点。
+          api_mode=authenticated
+          http_status=$(printf 'Authorization: Bearer %s\n' "${UPSTREAM_API_TOKEN:?}" | query_upstream_runs --header @-)
+          if [[ "$http_status" == 403 || "$http_status" == 404 ]]; then
+            report_api_error
+            api_mode=anonymous
+            http_status=$(query_upstream_runs)
+          fi
+          [[ "$http_status" == 200 ]] || { report_api_error; exit 1; }
+          run_id=$(jq -r --arg repo "$UPSTREAM_REPOSITORY" --arg tag "$SOURCE_TAG" --arg sha "$SOURCE_COMMIT" \
+            '[.workflow_runs[] | select(.head_repository.full_name == $repo and .head_branch == $tag and .head_sha == $sha and .event == "push" and .status == "completed" and .conclusion == "success")][0].id // empty' "$api_body")
           [[ "$run_id" =~ ^[0-9]+$ ]] || { echo 'No successful upstream release run for this tag and commit' >&2; exit 1; }
+          echo "Verified upstream release run $run_id ($api_mode)"
 
           images='[{"name":"open-ai-canvas-web","dockerfile":"Dockerfile"},{"name":"open-ai-canvas-backend","dockerfile":"backend/Dockerfile"}]'
           if [[ -f yingce-agent/Dockerfile ]]; then
